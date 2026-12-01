@@ -451,28 +451,105 @@ elif menu=="Auditoría del sistema":
     st.download_button("Descargar bitácora CSV",logs.to_csv(index=False).encode("utf-8-sig"),"bitacora_auditoria.csv","text/csv")
     st.caption("La bitácora SQLite de esta versión es demostrativa y no es inmutable ni constituye un repositorio de auditoría resistente a manipulación.")
 
+
 elif menu=="Administración de usuarios":
-    st.markdown("<div class='section'>GESTIÓN DE IDENTIDADES Y PRIVILEGIOS</div>",unsafe_allow_html=True)
-    if user["role"]!="Administrador": st.error("Acceso reservado a Administración.")
+    st.markdown("<div class='section'>GESTIÓN DE IDENTIDADES Y PRIVILEGIOS</div>", unsafe_allow_html=True)
+
+    if user["role"] != "Administrador":
+        st.error("Acceso reservado a Administración.")
     else:
-        c=conn(); us=pd.read_sql_query("SELECT id,username,full_name,role,active,created FROM users",c); c.close()
-        st.dataframe(us,use_container_width=True,hide_index=True)
+        st.subheader("USUARIOS REGISTRADOS EN GOOGLE SHEETS")
+
+        try:
+            result = sheets_api("list_users")
+            users_data = result.get("users", [])
+
+            if users_data:
+                visible = [
+                    {
+                        "Usuario": x.get("username", ""),
+                        "Nombre": x.get("full_name", ""),
+                        "Correo": x.get("email", ""),
+                        "Rol": x.get("role", ""),
+                        "Activo": x.get("active", False)
+                    }
+                    for x in users_data
+                ]
+                st.dataframe(pd.DataFrame(visible), use_container_width=True, hide_index=True)
+            else:
+                st.info("Todavía no hay usuarios registrados en Google Sheets.")
+
+        except Exception as e:
+            st.error(f"No se pudo consultar Google Sheets: {e}")
+
+        st.divider()
+        st.subheader("CREAR NUEVA CUENTA")
+
         with st.form("newuser"):
-            u=st.text_input("Nombre de usuario"); n=st.text_input("Nombre completo"); role=st.selectbox("Rol",["Responsable de becas","Evaluador","Revisor","Auditor","Postulante","Administrador"]); pw=st.text_input("Contraseña inicial (12 caracteres mínimo)",type="password")
-            ok=st.form_submit_button("Crear cuenta")
+            u = st.text_input("Nombre de usuario")
+            n = st.text_input("Nombre completo")
+            email = st.text_input("Correo electrónico")
+            role = st.selectbox(
+                "Rol",
+                ["Responsable de becas", "Evaluador", "Revisor", "Auditor", "Postulante"]
+            )
+            pw = st.text_input("Contraseña inicial (12 caracteres mínimo)", type="password")
+            ok = st.form_submit_button("CREAR CUENTA")
+
         if ok:
-            if not u or not n or len(pw)<12: st.error("Complete los campos y use contraseña de al menos 12 caracteres.")
+            if not u.strip() or not n.strip() or not email.strip() or len(pw) < 12:
+                st.error("Complete todos los campos. La contraseña debe tener al menos 12 caracteres.")
             else:
                 try:
-                    c=conn(); c.execute("INSERT INTO users(username,full_name,role,pw,created) VALUES(?,?,?,?,?)",(u,n,role,hash_pw(pw),datetime.now().isoformat())); c.commit(); c.close()
-                    log_event(user["username"],user["role"],"ALTA DE USUARIO","IDENTIDADES",f"{u} / {role}"); st.success("Usuario creado."); st.rerun()
-                except sqlite3.IntegrityError: st.error("Ese usuario ya existe.")
-        with st.form("deactivate"):
-            uid=st.number_input("ID de usuario a desactivar",min_value=1,step=1)
-            ok2=st.form_submit_button("Desactivar cuenta")
-        if ok2:
-            c=conn(); c.execute("UPDATE users SET active=0 WHERE id=? AND username<>?",(uid,user["username"])); c.commit(); c.close()
-            log_event(user["username"],user["role"],"REVOCACIÓN DE ACCESO","IDENTIDADES",f"ID {uid}"); st.success("Operación aplicada."); st.rerun()
+                    sheets_api(
+                        "create_user",
+                        username=u.strip(),
+                        full_name=n.strip(),
+                        email=email.strip(),
+                        role=role,
+                        pw_hash=hash_pw(pw)
+                    )
+                    log_event(
+                        user["username"],
+                        user["role"],
+                        "ALTA DE USUARIO",
+                        "IDENTIDADES",
+                        f"{u.strip()} / {role}"
+                    )
+                    st.success("Cuenta creada correctamente en Google Sheets.")
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"No se pudo crear la cuenta: {e}")
+
+        st.divider()
+        st.subheader("ACTIVAR O DESACTIVAR CUENTAS")
+
+        with st.form("change_status"):
+            target = st.text_input("Nombre de usuario de la cuenta")
+            active = st.selectbox("Estado de la cuenta", ["Desactivar", "Activar"])
+            change = st.form_submit_button("APLICAR CAMBIO")
+
+        if change:
+            if not target.strip():
+                st.error("Escriba el nombre de usuario.")
+            else:
+                try:
+                    sheets_api(
+                        "set_active",
+                        username=target.strip(),
+                        active=(active == "Activar")
+                    )
+                    log_event(
+                        user["username"],
+                        user["role"],
+                        "CAMBIO DE ESTADO",
+                        "IDENTIDADES",
+                        f"{target.strip()} / {active}"
+                    )
+                    st.success("Estado actualizado en Google Sheets.")
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"No se pudo actualizar la cuenta: {e}")
 
 elif menu=="Dictamen del caso":
     st.markdown("<div class='section'>DICTAMEN JURÍDICO INTEGRAL · ABOGADOS DEL DIABLO</div>",unsafe_allow_html=True)
