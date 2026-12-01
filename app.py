@@ -5,6 +5,7 @@ from datetime import datetime, date, timedelta
 from pathlib import Path
 import pandas as pd
 import plotly.express as px
+import urllib.request
 
 APP_DIR = Path(__file__).parent
 DB_PATH = APP_DIR / "becas_ia.db"
@@ -47,6 +48,34 @@ def verify_pw(pw, stored):
         s,h=stored.split(":")
         return hmac.compare_digest(hashlib.pbkdf2_hmac("sha256",pw.encode(),bytes.fromhex(s),310000).hex(),h)
     except Exception: return False
+
+def sheets_api(action, **payload):
+    url = st.secrets.get("GOOGLE_SHEETS_API_URL", "")
+    key = st.secrets.get("GOOGLE_SHEETS_API_KEY", "")
+
+    if not url or not key:
+        raise RuntimeError("Falta configurar Google Sheets en Secrets.")
+
+    body = json.dumps({
+        "action": action,
+        "api_key": key,
+        **payload
+    }).encode("utf-8")
+
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST"
+    )
+
+    with urllib.request.urlopen(req, timeout=25) as response:
+        result = json.loads(response.read().decode("utf-8"))
+
+    if not result.get("ok"):
+        raise RuntimeError(result.get("error", "Error en Google Sheets"))
+
+    return result
 
 def log_event(user, role, action, module, detail="", severity="INFO"):
     c=conn()
@@ -122,35 +151,94 @@ def header():
 def kpi(label,val,sub=""):
     st.markdown(f'<div class="kpi"><small>{label}</small><h2>{val}</h2><span style="color:#bd9b96;font-size:12px">{sub}</span></div>',unsafe_allow_html=True)
 
+
 def login_screen():
     header()
-    st.markdown("<div class='section'>ACCESO CONTROLADO AL SISTEMA</div>",unsafe_allow_html=True)
-    c=conn(); count=c.execute("SELECT COUNT(*) FROM users").fetchone()[0]; c.close()
-    if count==0:
-        st.warning("Primer acceso: registre la cuenta administradora. No existe una contraseña predeterminada.")
+    st.markdown("<div class='section'>ACCESO CONTROLADO AL SISTEMA</div>", unsafe_allow_html=True)
+
+    c = conn()
+    count = c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    c.close()
+
+    if count == 0:
+        st.warning("Primer acceso: registre la cuenta administradora.")
         with st.form("bootstrap"):
-            u=st.text_input("Usuario",placeholder="admin_becas")
-            n=st.text_input("Nombre completo")
-            p=st.text_input("Contraseña (mínimo 12 caracteres)",type="password")
-            p2=st.text_input("Repita la contraseña",type="password")
-            ok=st.form_submit_button("CREAR ADMINISTRADOR")
+            u = st.text_input("Usuario", placeholder="admin_becas")
+            n = st.text_input("Nombre completo")
+            p = st.text_input("Contraseña (mínimo 12 caracteres)", type="password")
+            p2 = st.text_input("Repita la contraseña", type="password")
+            ok = st.form_submit_button("CREAR ADMINISTRADOR")
+
         if ok:
-            if not u.strip() or not n.strip() or len(p)<12 or p!=p2: st.error("Revise usuario, nombre y contraseña. Debe tener 12 caracteres como mínimo.")
+            if not u.strip() or not n.strip() or len(p) < 12 or p != p2:
+                st.error("Revise los datos y la contraseña.")
             else:
-                c=conn(); c.execute("INSERT INTO users(username,full_name,role,pw,created) VALUES(?,?,?,?,?)",(u.strip(),n.strip(),"Administrador",hash_pw(p),datetime.now().isoformat())); c.commit(); c.close()
-                st.success("Cuenta creada. Inicie sesión."); st.rerun()
+                c = conn()
+                c.execute(
+                    "INSERT INTO users(username,full_name,role,pw,created) VALUES(?,?,?,?,?)",
+                    (u.strip(), n.strip(), "Administrador", hash_pw(p),
+                     datetime.now().isoformat())
+                )
+                c.commit()
+                c.close()
+                st.success("Administrador creado.")
+                st.rerun()
+
     else:
         with st.form("login"):
-            u=st.text_input("Usuario")
-            p=st.text_input("Contraseña",type="password")
-            ok=st.form_submit_button("INGRESAR")
+            u = st.text_input("Usuario")
+            p = st.text_input("Contraseña", type="password")
+            ok = st.form_submit_button("INGRESAR")
+
         if ok:
-            c=conn(); row=c.execute("SELECT * FROM users WHERE username=? AND active=1",(u.strip(),)).fetchone(); c.close()
-            if row and verify_pw(p,row["pw"]):
-                st.session_state.auth={"username":row["username"],"name":row["full_name"],"role":row["role"]}
-                log_event(row["username"],row["role"],"INICIO DE SESIÓN","AUTENTICACIÓN","Acceso exitoso")
-                st.rerun()
-            else: st.error("Credenciales incorrectas o cuenta inactiva.")
+            try:
+                account = None
+
+                c = conn()
+                row = c.execute(
+                    "SELECT * FROM users WHERE username=? AND active=1",
+                    (u.strip(),)
+                ).fetchone()
+                c.close()
+
+                if row and verify_pw(p, row["pw"]):
+                    account = {
+                        "username": row["username"],
+                        "name": row["full_name"],
+                        "role": row["role"]
+                    }
+                else:
+                    result = sheets_api(
+                        "get_login_record",
+                        username=u.strip()
+                    )
+                    record = result.get("user")
+
+                    if record and record.get("active") and verify_pw(
+                        p, record.get("pw_hash", "")
+                    ):
+                        account = {
+                            "username": record["username"],
+                            "name": record["full_name"],
+                            "role": record["role"]
+                        }
+
+                if account:
+                    st.session_state.auth = account
+                    log_event(
+                        account["username"],
+                        account["role"],
+                        "INICIO DE SESIÓN",
+                        "AUTENTICACIÓN",
+                        "Acceso exitoso"
+                    )
+                    st.rerun()
+                else:
+                    st.error("Credenciales incorrectas o cuenta pendiente de aprobación.")
+
+            except Exception as e:
+                st.error(f"Error de conexión: {e}")
+
     st.caption("Entorno académico demostrativo. Utilice datos ficticios; no cargue documentos personales reales.")
 
 if "auth" not in st.session_state:
